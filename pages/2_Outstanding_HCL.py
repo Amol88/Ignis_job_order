@@ -22,13 +22,21 @@ st.caption(
 def clean_num(val):
     if pd.isna(val):
         return 0.0
-    s = str(val).replace(",", "").replace("CR", "").replace("DR", "").replace("Dr", "").replace("Cr", "").strip()
+    s = (
+        str(val)
+        .replace(",", "")
+        .replace("CR", "")
+        .replace("DR", "")
+        .replace("Dr", "")
+        .replace("Cr", "")
+        .strip()
+    )
     m = re.search(r"-?\d+(?:\.\d+)?", s)
     return float(m.group()) if m else 0.0
 
 
 def normalize_inv_no(inv):
-    """Invoice number normalise karta hai aur O/0 typo comparison ke liye clean key deta hai."""
+    """Invoice number normalise karta hai."""
     if pd.isna(inv):
         return ""
     return re.sub(r"\s+", "", str(inv)).upper()
@@ -68,7 +76,6 @@ def parse_bank_pdf(file_bytes, party_keyword="HAWKINS"):
                     if not row or len(row) < 5:
                         continue
                     c0 = str(row[0] or "").strip()
-                    # Multi-row merged cells handle karne ke liye split by newline
                     dates = [d.strip() for d in c0.split("\n") if date_pattern.match(d.strip())]
                     if not dates:
                         continue
@@ -91,8 +98,6 @@ def parse_bank_pdf(file_bytes, party_keyword="HAWKINS"):
                             "Credit": clean_num(credits[0]) if credits else 0.0,
                         })
                     else:
-                        # Agar ek cell mein multiple dates merge ho gayi hon
-                        # Description ko NEFT/RTGS/IMPS/IBNEFT/IBTJSB/UPI/CSHWDL markers par split karein
                         desc_flat = " ".join(desc_col.split())
                         split_parts = re.split(
                             r"(?=(?:IBNEFT|IBTJSB|MBTJSB|NEFT|RTGS|IMPS|UPI|CSHWDL|FNDTRF|FNDDR)/?)",
@@ -113,7 +118,6 @@ def parse_bank_pdf(file_bytes, party_keyword="HAWKINS"):
         return df_bank, df_bank
 
     df_bank = df_bank.dropna(subset=["Bank_Date"]).reset_index(drop=True)
-    # Party Credits filter
     mask = (
         df_bank["Description"].str.contains(party_keyword, case=False, na=False)
         & (df_bank["Credit"] > 0)
@@ -155,24 +159,19 @@ def parse_sales_excel(file_bytes, selected_parties, gst_rate=18.0):
     data = df_raw.iloc[header_idx + 1 :, :9].copy()
     data.columns = ["Date", "Inv_No", "Particulars", "GSTIN", "Item", "Qty", "Unit", "Price", "Amount"]
 
-    # Party aur Date forward-fill karein
     data["Party_Clean"] = data["Particulars"].apply(
         lambda x: str(x).strip() if pd.notna(x) and str(x).strip() != "" else None
     )
     data["Party_Clean"] = data["Party_Clean"].ffill()
     data["Date_Clean"] = data["Date"].apply(parse_date_safe).ffill()
 
-    # Selected parties filter
     data = data[data["Party_Clean"].isin(selected_parties)].copy()
-
-    # Sirf valid invoice rows rakhein
     data = data[data["Inv_No"].notna() & (data["Inv_No"].astype(str).str.strip() != "")].copy()
     data["Inv_No_Raw"] = data["Inv_No"].astype(str).str.strip()
     data["Inv_Key"] = data["Inv_No_Raw"].apply(normalize_inv_no)
     data["Inv_Loose_Key"] = data["Inv_No_Raw"].apply(loose_inv_key)
     data["Amount"] = pd.to_numeric(data["Amount"], errors="coerce").fillna(0.0)
 
-    # Group by Invoice No
     inv_df = (
         data.groupby(["Inv_No_Raw", "Inv_Key", "Inv_Loose_Key", "Party_Clean"], as_index=False)
         .agg(
@@ -206,13 +205,12 @@ def parse_tally_excel(file_bytes):
     df.columns = ["Date", "DrCr", "Particulars", "Vch_Type", "Vch_No", "Debit", "Credit"]
 
     df["Date_Clean"] = df["Date"].apply(parse_date_safe)
-    df["Particulars_Clean"] = df["Particulars"].astype(str).str.strip()
-    df["Vch_Type_Clean"] = df["Vch_Type"].astype(str).str.strip()
+    df["Particulars_Clean"] = df["Particulars"].apply(lambda x: "" if pd.isna(x) else str(x).strip())
+    df["Vch_Type_Clean"] = df["Vch_Type"].apply(lambda x: "" if pd.isna(x) else str(x).strip())
     df["Vch_No_Clean"] = df["Vch_No"].apply(lambda x: "" if pd.isna(x) else str(x).strip())
     df["Debit_Num"] = df["Debit"].apply(clean_num)
     df["Credit_Num"] = df["Credit"].apply(clean_num)
 
-    # Opening & Closing Balance extract karein
     ob_rows = df[df["Particulars_Clean"].str.contains("Opening Balance", case=False, na=False)]
     opening_bal = 0.0
     if not ob_rows.empty:
@@ -221,10 +219,8 @@ def parse_tally_excel(file_bytes):
     cb_rows = df[df["Particulars_Clean"].str.contains("Closing Balance", case=False, na=False)]
     tally_closing = 0.0
     if not cb_rows.empty:
-        # Tally ledger mein Closing Balance opposite side par likha hota hai
         tally_closing = float(cb_rows.iloc[0]["Credit_Num"] - cb_rows.iloc[0]["Debit_Num"])
 
-    # Sales entries
     tally_sales = df[df["Vch_Type_Clean"].str.lower() == "sales"].copy()
     tally_sales["Inv_Key"] = tally_sales["Vch_No_Clean"].apply(normalize_inv_no)
     tally_sales["Inv_Loose_Key"] = tally_sales["Vch_No_Clean"].apply(loose_inv_key)
@@ -232,16 +228,17 @@ def parse_tally_excel(file_bytes):
         columns={"Date_Clean": "Tally_Date", "Vch_No_Clean": "Tally_Inv_No", "Debit_Num": "Tally_Sales_Amount"}
     )[["Tally_Date", "Tally_Inv_No", "Inv_Key", "Inv_Loose_Key", "Tally_Sales_Amount"]].reset_index(drop=True)
 
-    # Receipt entries
     tally_receipts = df[df["Vch_Type_Clean"].str.lower() == "receipt"].copy()
     tally_receipts = tally_receipts.rename(
         columns={"Date_Clean": "Tally_Date", "Vch_No_Clean": "Tally_Vch_No", "Credit_Num": "Tally_Receipt_Amount"}
     )[["Tally_Date", "Tally_Vch_No", "Particulars_Clean", "Tally_Receipt_Amount"]].reset_index(drop=True)
     tally_receipts["Tally_Row_ID"] = tally_receipts.index + 1
 
-    # Other entries (Payment / Journal / Credit Note etc.)
+    # Bottom Total rows ignore karne ke liye Date_Clean aur Vch_Type check
     other_mask = (
-        ~df["Vch_Type_Clean"].str.lower().isin(["sales", "receipt", "nan", ""])
+        df["Date_Clean"].notna()
+        & df["Vch_Type"].notna()
+        & ~df["Vch_Type_Clean"].str.lower().isin(["sales", "receipt", "nan", "none", ""])
         & ~df["Particulars_Clean"].str.contains("Opening Balance|Closing Balance", case=False, na=False)
         & ((df["Debit_Num"] > 0) | (df["Credit_Num"] > 0))
     )
@@ -266,11 +263,9 @@ def parse_payment_voucher_pdfs(uploaded_pdfs):
             for page in pdf.pages:
                 full_text += "\n" + (page.extract_text() or "")
 
-        # Voucher No
         v_no_m = re.search(r"(WT/PAYV/[A-Z0-9/]+)", full_text)
         voucher_no = v_no_m.group(1) if v_no_m else f.name
 
-        # Voucher Date (e.g. Apr 2 2026)
         date_m = re.search(
             r"Cheque/DD/RTGS\s*No\s*&\s*Date\s*:\s*\S*\s*([A-Za-z]{3}\s+\d{1,2}\s+\d{4})",
             full_text,
@@ -280,7 +275,6 @@ def parse_payment_voucher_pdfs(uploaded_pdfs):
             date_m = re.search(r"\b([A-Za-z]{3}\s+\d{1,2}\s+\d{4})\b", full_text)
         pay_date = parse_date_safe(date_m.group(1)) if date_m else pd.NaT
 
-        # Total Payment Voucher Amount
         tot_m = re.search(r"Total\s+Payment\s+Voucher\s+Amount\s+Rs\s*:\s*([\d,]+\.\d+)", full_text, re.IGNORECASE)
         total_amt = clean_num(tot_m.group(1)) if tot_m else 0.0
 
@@ -291,7 +285,6 @@ def parse_payment_voucher_pdfs(uploaded_pdfs):
             "Voucher_Total_Amount": total_amt,
         })
 
-        # Line items: e.g. "1 25-26/735 [Mar 18 2026] IGNIS CUT 3112.00 Dr"
         line_pattern = re.compile(
             r"(?P<inv>\d{2}-\d{2}/[A-Za-z0-9]+)\s*\[(?P<inv_dt>[^\]]+)\].*?(?P<amt>[\d,]+\.\d{2})\s*(?P<drcr>Dr|Cr)",
             re.IGNORECASE,
@@ -301,7 +294,6 @@ def parse_payment_voucher_pdfs(uploaded_pdfs):
             found_any = True
             amt_val = clean_num(m.group("amt"))
             drcr = m.group("drcr").strip().upper()
-            # Cr entry inside payment voucher usually means TDS / Deduction
             signed_amt = amt_val if drcr == "DR" else -amt_val
             inv_raw = m.group("inv").strip()
             voucher_lines.append({
@@ -336,7 +328,6 @@ def parse_payment_voucher_pdfs(uploaded_pdfs):
 # 5. RECONCILIATION ENGINES
 # ---------------------------------------------------------
 def reconcile_sales_vs_tally(sales_df, tally_sales_df, amt_tol=1.0):
-    # First check duplicates inside Tally
     tally_grp = tally_sales_df.groupby("Inv_Loose_Key", as_index=False).agg(
         Tally_Inv_No=("Tally_Inv_No", lambda x: ", ".join(x)),
         Tally_Date=("Tally_Date", "first"),
@@ -386,7 +377,6 @@ def reconcile_bank_vs_tally(bank_df, tally_rcpt_df, amt_tol=1.0, date_tol_days=3
 
     results = []
 
-    # Pass 1: Exact Date + Exact Amount
     for bi, brow in b.iterrows():
         cand = t[
             (~t["Matched"])
@@ -409,7 +399,6 @@ def reconcile_bank_vs_tally(bank_df, tally_rcpt_df, amt_tol=1.0, date_tol_days=3
                 "Source_Sheet_Issue": "OK",
             })
 
-    # Pass 2: Same Amount within +/- date_tol_days (Date Mismatch)
     for bi, brow in b[~b["Matched"]].iterrows():
         cand = t[
             (~t["Matched"])
@@ -432,7 +421,6 @@ def reconcile_bank_vs_tally(bank_df, tally_rcpt_df, amt_tol=1.0, date_tol_days=3
                 "Source_Sheet_Issue": "Tally Sheet (vs Bank Statement)",
             })
 
-    # Pass 3: Unmatched Bank Credits (Missing in Tally)
     for bi, brow in b[~b["Matched"]].iterrows():
         results.append({
             "Bank_Date": brow["Bank_Date"],
@@ -446,7 +434,6 @@ def reconcile_bank_vs_tally(bank_df, tally_rcpt_df, amt_tol=1.0, date_tol_days=3
             "Source_Sheet_Issue": "Tally Sheet (Missing Receipt)",
         })
 
-    # Pass 4: Unmatched Tally Receipts (Extra / Wrong in Tally)
     for ti, trow in t[~t["Matched"]].iterrows():
         results.append({
             "Bank_Date": pd.NaT,
@@ -478,20 +465,17 @@ def reconcile_vouchers_vs_bank(v_headers, bank_df, amt_tol=1.0, date_tol_days=3)
         v_dt = vr["Voucher_Date"]
         v_amt = vr["Voucher_Total_Amount"]
 
-        # Exact match
         cand = b[
             (~b["Used"])
             & (b["Bank_Date"] == v_dt)
             & ((b["Credit"] - v_amt).abs() <= amt_tol)
         ]
-        status = ""
         if not cand.empty:
             bi = cand.index[0]
             b.at[bi, "Used"] = True
             status = "Matched with Bank"
             b_dt, b_amt = b.at[bi, "Bank_Date"], b.at[bi, "Credit"]
         else:
-            # Date tolerance match
             cand2 = b[
                 (~b["Used"])
                 & ((b["Credit"] - v_amt).abs() <= amt_tol)
@@ -556,7 +540,7 @@ def build_invoice_outstanding(sales_df, voucher_lines_df):
 
 
 # ---------------------------------------------------------
-# EXCEL EXPORT WITH CLEAN FORMATTING
+# EXCEL EXPORT WITH CLEAN FORMATTING (PYTHON 3.14 SAFE)
 # ---------------------------------------------------------
 def export_to_excel(sheets_dict):
     output = io.BytesIO()
@@ -584,10 +568,8 @@ def export_to_excel(sheets_dict):
 
             for col_idx, col_name in enumerate(df_write.columns):
                 ws.write(0, col_idx, col_name, hdr_fmt)
-                max_len = max(
-                    len(str(col_name)),
-                    df_write[col_name].astype(str).map(len).max() if len(df_write) > 0 else 10,
-                )
+                col_vals = [len(str(v)) for v in df_write[col_name].tolist() if pd.notna(v)]
+                max_len = max(len(str(col_name)), max(col_vals, default=10))
                 width = min(max_len + 4, 42)
                 if pd.api.types.is_numeric_dtype(df_write[col_name]):
                     ws.set_column(col_idx, col_idx, max(width, 15), num_fmt)
@@ -636,19 +618,15 @@ if bank_file and sales_file and tally_file:
 
     if st.button("🚀 Run 4-Way Reconciliation & Extract Exact Outstanding", type="primary"):
         with st.spinner("Files analyze aur reconcile ho rahi hain..."):
-            # 1. Bank
             _, bank_party_df = parse_bank_pdf(bank_file.read(), party_keyword=party_bank_kw)
-            # 2. Sales
             sales_df = parse_sales_excel(sales_bytes, selected_parties, gst_rate=gst_rate)
-            # 3. Tally
             ob_tally, cb_tally, tally_sales_df, tally_rcpt_df, tally_other_df = parse_tally_excel(tally_file.read())
-            # 4. Vouchers
+
             if voucher_files:
                 v_headers, v_lines = parse_payment_voucher_pdfs(voucher_files)
             else:
                 v_headers, v_lines = pd.DataFrame(), pd.DataFrame()
 
-            # Reconciliations
             sales_audit_df = reconcile_sales_vs_tally(sales_df, tally_sales_df, amt_tol=amt_tol)
             bank_audit_df = reconcile_bank_vs_tally(
                 bank_party_df, tally_rcpt_df, amt_tol=amt_tol, date_tol_days=date_tol
@@ -658,7 +636,6 @@ if bank_file and sales_file and tally_file:
             )
             inv_outstanding_df = build_invoice_outstanding(sales_df, v_lines)
 
-            # Summary Calculations
             total_sales_correct = round(sales_df["Sales_Gross_Amount"].sum(), 2)
             total_bank_received = round(bank_party_df["Credit"].sum(), 2)
             exact_outstanding = round(ob_tally + total_sales_correct - total_bank_received, 2)
@@ -673,7 +650,6 @@ if bank_file and sales_file and tally_file:
                 {"Particulars": "Net Difference (Exact - Tally)", "Amount_INR": net_diff_vs_tally},
             ])
 
-            # KPI Metrics
             st.divider()
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Correct Sales (Sales Sheet)", f"₹{total_sales_correct:,.2f}")
@@ -681,7 +657,6 @@ if bank_file and sales_file and tally_file:
             m3.metric("Exact Outstanding", f"₹{exact_outstanding:,.2f}")
             m4.metric("Diff vs Tally Closing", f"₹{net_diff_vs_tally:,.2f}")
 
-            # Tabs for Detailed Review
             t1, t2, t3, t4, t5 = st.tabs([
                 "📌 Summary & Outstanding",
                 "🚨 Sales vs Tally Mismatches",
@@ -712,7 +687,6 @@ if bank_file and sales_file and tally_file:
                 else:
                     st.write("**Payment Voucher Total vs Bank Statement:**")
                     st.dataframe(voucher_bank_audit_df, use_container_width=True)
-                    # Prior year / Opening balance bills mentioned in vouchers
                     sales_keys = set(sales_df["Inv_Loose_Key"])
                     prior_bills = v_lines[~v_lines["Inv_Loose_Key"].isin(sales_keys)]
                     if not prior_bills.empty:
@@ -722,7 +696,6 @@ if bank_file and sales_file and tally_file:
             with t5:
                 st.dataframe(inv_outstanding_df, use_container_width=True)
 
-            # Excel Download
             excel_bytes = export_to_excel({
                 "Summary_Reconciliation": summary_df,
                 "Exact_Outstanding_Invoices": inv_outstanding_df,
