@@ -1,2 +1,7 @@
 streamlit
 openpyxl
+pdfplumber>=0.11.0
+pypdf>=4.0.0
+xlsxwriter>=3.2.0
+openpyxl>=3.1.2
+pandas>=2.0.0
