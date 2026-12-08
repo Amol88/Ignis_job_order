@@ -36,14 +36,12 @@ def clean_num(val):
 
 
 def normalize_inv_no(inv):
-    """Invoice number normalise karta hai."""
     if pd.isna(inv):
         return ""
     return re.sub(r"\s+", "", str(inv)).upper()
 
 
 def loose_inv_key(inv):
-    """Letter O ko digit 0 se replace karke typo detect karne ke liye."""
     return normalize_inv_no(inv).replace("O", "0")
 
 
@@ -59,6 +57,17 @@ def parse_date_safe(val):
         except Exception:
             continue
     return pd.to_datetime(s, dayfirst=True, errors="coerce")
+
+
+def format_dates_for_display(df):
+    """Streamlit tables mein har date column ko DD/MM/YYYY format mein dikhane ke liye (bina time ke)."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    for col in out.columns:
+        if pd.api.types.is_datetime64_any_dtype(out[col]):
+            out[col] = out[col].dt.strftime("%d/%m/%Y").fillna("")
+    return out
 
 
 # ---------------------------------------------------------
@@ -153,7 +162,7 @@ def get_sales_parties(file_bytes):
 
 
 def parse_sales_excel(file_bytes, selected_parties, gst_rate=18.0):
-    parties, sheet, header_idx = get_sales_parties(file_bytes)
+    _, sheet, header_idx = get_sales_parties(file_bytes)
     df_raw = pd.read_excel(io.BytesIO(file_bytes), sheet_name=sheet, header=None)
 
     data = df_raw.iloc[header_idx + 1 :, :9].copy()
@@ -234,7 +243,6 @@ def parse_tally_excel(file_bytes):
     )[["Tally_Date", "Tally_Vch_No", "Particulars_Clean", "Tally_Receipt_Amount"]].reset_index(drop=True)
     tally_receipts["Tally_Row_ID"] = tally_receipts.index + 1
 
-    # Bottom Total rows ignore karne ke liye Date_Clean aur Vch_Type check
     other_mask = (
         df["Date_Clean"].notna()
         & df["Vch_Type"].notna()
@@ -540,18 +548,196 @@ def build_invoice_outstanding(sales_df, voucher_lines_df):
 
 
 # ---------------------------------------------------------
-# EXCEL EXPORT WITH CLEAN FORMATTING (PYTHON 3.14 SAFE)
+# NEW SHEET 1: LIST OF SALES VOUCHER VS VOUCHER VS BANK
+# ---------------------------------------------------------
+def build_sales_vs_voucher_vs_bank(sales_df, v_lines, voucher_bank_audit_df, amt_tol=1.0):
+    s_base = sales_df[
+        ["Inv_Loose_Key", "Sales_Date", "Inv_No_Raw", "Party_Clean", "Sales_Gross_Amount"]
+    ].rename(columns={"Inv_No_Raw": "Sales_Inv_No", "Party_Clean": "Party"})
+
+    if v_lines is not None and not v_lines.empty:
+        v_work = v_lines.copy()
+        if voucher_bank_audit_df is not None and not voucher_bank_audit_df.empty:
+            vb_map = voucher_bank_audit_df[
+                ["Voucher_No", "Voucher_Amount", "Bank_Date", "Bank_Amount", "Status"]
+            ].drop_duplicates(subset=["Voucher_No"]).rename(columns={"Status": "Bank_Match_Status"})
+            v_work = pd.merge(v_work, vb_map, on="Voucher_No", how="left")
+        else:
+            v_work["Voucher_Amount"] = 0.0
+            v_work["Bank_Date"] = pd.NaT
+            v_work["Bank_Amount"] = 0.0
+            v_work["Bank_Match_Status"] = "No Bank Match"
+
+        v_agg = v_work.groupby("Inv_Loose_Key", as_index=False).agg(
+            Voucher_Inv_No=("Inv_No_Voucher", "first"),
+            Voucher_No=("Voucher_No", lambda x: ", ".join(sorted(set(x.dropna().astype(str))))),
+            Voucher_Date=("Voucher_Date", "max"),
+            Voucher_Inv_Paid=("Line_Amount", "sum"),
+            Voucher_Total_Amt=("Voucher_Amount", "first"),
+            Bank_Date=("Bank_Date", "max"),
+            Bank_Credit_Amt=("Bank_Amount", "first"),
+            Bank_Match_Status=("Bank_Match_Status", lambda x: " | ".join(sorted(set(x.dropna().astype(str))))),
+        )
+        merged = pd.merge(s_base, v_agg, on="Inv_Loose_Key", how="outer")
+    else:
+        merged = s_base.copy()
+        merged["Voucher_Inv_No"] = ""
+        merged["Voucher_No"] = ""
+        merged["Voucher_Date"] = pd.NaT
+        merged["Voucher_Inv_Paid"] = 0.0
+        merged["Voucher_Total_Amt"] = 0.0
+        merged["Bank_Date"] = pd.NaT
+        merged["Bank_Credit_Amt"] = 0.0
+        merged["Bank_Match_Status"] = "No Voucher Uploaded"
+
+    merged["Sales_Gross_Amount"] = merged["Sales_Gross_Amount"].fillna(0.0)
+    merged["Voucher_Inv_Paid"] = merged["Voucher_Inv_Paid"].fillna(0.0)
+    merged["Voucher_Total_Amt"] = merged["Voucher_Total_Amt"].fillna(0.0)
+    merged["Bank_Credit_Amt"] = merged["Bank_Credit_Amt"].fillna(0.0)
+    merged["Voucher_No"] = merged["Voucher_No"].fillna("")
+    merged["Voucher_Inv_No"] = merged["Voucher_Inv_No"].fillna("")
+    merged["Bank_Match_Status"] = merged["Bank_Match_Status"].fillna("Unpaid (No Voucher)")
+    merged["Pending_Amount"] = (merged["Sales_Gross_Amount"] - merged["Voucher_Inv_Paid"]).round(2)
+
+    def overall_status(r):
+        if pd.isna(r["Sales_Inv_No"]) or str(r["Sales_Inv_No"]).strip() == "":
+            return f"Prior Year / Not in Sales Sheet | {r['Bank_Match_Status']}"
+        if r["Voucher_Inv_Paid"] == 0:
+            return "Unpaid (No Voucher)"
+        if abs(r["Pending_Amount"]) <= amt_tol:
+            if "Matched with Bank" in str(r["Bank_Match_Status"]):
+                return "Paid & Verified in Bank"
+            return f"Paid in Voucher | {r['Bank_Match_Status']}"
+        if r["Pending_Amount"] > amt_tol:
+            return f"Short Paid / Check TDS | {r['Bank_Match_Status']}"
+        return f"Overpaid | {r['Bank_Match_Status']}"
+
+    merged["Overall_Status"] = merged.apply(overall_status, axis=1)
+    merged["Sort_Date"] = merged["Sales_Date"].fillna(merged["Voucher_Date"])
+    merged = merged.sort_values("Sort_Date").drop(columns=["Sort_Date", "Inv_Loose_Key"]).reset_index(drop=True)
+
+    cols = [
+        "Sales_Date",
+        "Sales_Inv_No",
+        "Party",
+        "Sales_Gross_Amount",
+        "Voucher_No",
+        "Voucher_Inv_No",
+        "Voucher_Date",
+        "Voucher_Inv_Paid",
+        "Voucher_Total_Amt",
+        "Bank_Date",
+        "Bank_Credit_Amt",
+        "Bank_Match_Status",
+        "Pending_Amount",
+        "Overall_Status",
+    ]
+    return merged[cols]
+
+
+# ---------------------------------------------------------
+# NEW SHEET 2: LIST OF SALES VOUCHER VS TALLY VS VOUCHER
+# ---------------------------------------------------------
+def build_sales_vs_tally_vs_voucher(sales_audit_df, v_lines, amt_tol=1.0):
+    st_base = sales_audit_df[
+        [
+            "Inv_Loose_Key",
+            "Sales_Date",
+            "Sales_Inv_No",
+            "Sales_Gross_Amount",
+            "Tally_Date",
+            "Tally_Inv_No",
+            "Tally_Sales_Amount",
+            "Diff_Amount",
+            "Status",
+        ]
+    ].rename(columns={"Diff_Amount": "Sales_vs_Tally_Diff", "Status": "Sales_vs_Tally_Status"})
+
+    if v_lines is not None and not v_lines.empty:
+        v_agg = v_lines.groupby("Inv_Loose_Key", as_index=False).agg(
+            Voucher_Inv_No=("Inv_No_Voucher", "first"),
+            Voucher_No=("Voucher_No", lambda x: ", ".join(sorted(set(x.dropna().astype(str))))),
+            Voucher_Date=("Voucher_Date", "max"),
+            Voucher_Paid_Amt=("Line_Amount", "sum"),
+        )
+        merged = pd.merge(st_base, v_agg, on="Inv_Loose_Key", how="outer")
+    else:
+        merged = st_base.copy()
+        merged["Voucher_Inv_No"] = ""
+        merged["Voucher_No"] = ""
+        merged["Voucher_Date"] = pd.NaT
+        merged["Voucher_Paid_Amt"] = 0.0
+
+    merged["Sales_Gross_Amount"] = merged["Sales_Gross_Amount"].fillna(0.0)
+    merged["Tally_Sales_Amount"] = merged["Tally_Sales_Amount"].fillna(0.0)
+    merged["Sales_vs_Tally_Diff"] = merged["Sales_vs_Tally_Diff"].fillna(0.0)
+    merged["Voucher_Paid_Amt"] = merged["Voucher_Paid_Amt"].fillna(0.0)
+    merged["Sales_vs_Tally_Status"] = merged["Sales_vs_Tally_Status"].fillna("Not in Current Sales & Tally (Prior Year)")
+    merged["Voucher_No"] = merged["Voucher_No"].fillna("")
+    merged["Voucher_Inv_No"] = merged["Voucher_Inv_No"].fillna("")
+
+    merged["Pending_vs_Sales"] = (merged["Sales_Gross_Amount"] - merged["Voucher_Paid_Amt"]).round(2)
+    merged["Pending_vs_Tally"] = (merged["Tally_Sales_Amount"] - merged["Voucher_Paid_Amt"]).round(2)
+
+    def status_3way(r):
+        st_stat = str(r["Sales_vs_Tally_Status"])
+        if "Prior Year" in st_stat:
+            return "Paid in Voucher (Prior Year / Opening Bill)"
+        if r["Voucher_Paid_Amt"] == 0:
+            pay_stat = "Unpaid"
+        elif abs(r["Pending_vs_Sales"]) <= amt_tol:
+            pay_stat = "Paid"
+        elif r["Pending_vs_Sales"] > amt_tol:
+            pay_stat = "Short Paid / Check TDS"
+        else:
+            pay_stat = "Overpaid"
+
+        if st_stat == "Matched" and pay_stat == "Paid":
+            return "All 3 Matched & Paid"
+        return f"Sales-Tally: {st_stat} | Payment: {pay_stat}"
+
+    merged["Overall_3Way_Status"] = merged.apply(status_3way, axis=1)
+    merged["Sort_Date"] = merged["Sales_Date"].fillna(merged["Tally_Date"]).fillna(merged["Voucher_Date"])
+    merged = merged.sort_values("Sort_Date").drop(columns=["Sort_Date", "Inv_Loose_Key"]).reset_index(drop=True)
+
+    cols = [
+        "Sales_Date",
+        "Sales_Inv_No",
+        "Sales_Gross_Amount",
+        "Tally_Date",
+        "Tally_Inv_No",
+        "Tally_Sales_Amount",
+        "Sales_vs_Tally_Diff",
+        "Sales_vs_Tally_Status",
+        "Voucher_No",
+        "Voucher_Inv_No",
+        "Voucher_Date",
+        "Voucher_Paid_Amt",
+        "Pending_vs_Sales",
+        "Pending_vs_Tally",
+        "Overall_3Way_Status",
+    ]
+    return merged[cols]
+
+
+# ---------------------------------------------------------
+# EXCEL EXPORT WITH STRICT DD/MM/YYYY DATE FORMAT (NO TIME)
 # ---------------------------------------------------------
 def export_to_excel(sheets_dict):
     output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+    with pd.ExcelWriter(
+        output,
+        engine="xlsxwriter",
+        date_format="dd/mm/yyyy",
+        datetime_format="dd/mm/yyyy",
+    ) as writer:
         wb = writer.book
         hdr_fmt = wb.add_format({
             "bold": True, "bg_color": "#1F4E78", "font_color": "white",
             "border": 1, "align": "center", "valign": "vcenter"
         })
         num_fmt = wb.add_format({"num_format": "#,##0.00", "border": 1, "align": "right"})
-        date_fmt = wb.add_format({"num_format": "dd-mmm-yyyy", "border": 1, "align": "center"})
+        date_fmt = wb.add_format({"num_format": "dd/mm/yyyy", "border": 1, "align": "center"})
         txt_fmt = wb.add_format({"border": 1, "align": "left"})
 
         for name, df in sheets_dict.items():
@@ -563,19 +749,27 @@ def export_to_excel(sheets_dict):
                 continue
 
             df_write = df.copy()
+            date_cols = set()
+            for col in df_write.columns:
+                if pd.api.types.is_datetime64_any_dtype(df_write[col]):
+                    date_cols.add(col)
+                    # Time component hata kar pure date object rakhein
+                    df_write[col] = df_write[col].dt.date
+
             df_write.to_excel(writer, sheet_name=safe_name, index=False, startrow=1, header=False)
             ws = writer.sheets[safe_name]
 
             for col_idx, col_name in enumerate(df_write.columns):
                 ws.write(0, col_idx, col_name, hdr_fmt)
-                col_vals = [len(str(v)) for v in df_write[col_name].tolist() if pd.notna(v)]
-                max_len = max(len(str(col_name)), max(col_vals, default=10))
-                width = min(max_len + 4, 42)
-                if pd.api.types.is_numeric_dtype(df_write[col_name]):
-                    ws.set_column(col_idx, col_idx, max(width, 15), num_fmt)
-                elif pd.api.types.is_datetime64_any_dtype(df_write[col_name]):
+                if col_name in date_cols:
                     ws.set_column(col_idx, col_idx, 14, date_fmt)
+                elif pd.api.types.is_numeric_dtype(df_write[col_name]):
+                    col_vals = [len(f"{v:,.2f}") for v in df_write[col_name].tolist() if pd.notna(v)]
+                    width = min(max(len(str(col_name)), max(col_vals, default=12)) + 4, 24)
+                    ws.set_column(col_idx, col_idx, max(width, 15), num_fmt)
                 else:
+                    col_vals = [len(str(v)) for v in df_write[col_name].tolist() if pd.notna(v)]
+                    width = min(max(len(str(col_name)), max(col_vals, default=10)) + 4, 42)
                     ws.set_column(col_idx, col_idx, width, txt_fmt)
             ws.freeze_panes(1, 0)
 
@@ -636,6 +830,14 @@ if bank_file and sales_file and tally_file:
             )
             inv_outstanding_df = build_invoice_outstanding(sales_df, v_lines)
 
+            # 2 New 3-Way Comparison Sheets
+            sales_voucher_bank_df = build_sales_vs_voucher_vs_bank(
+                sales_df, v_lines, voucher_bank_audit_df, amt_tol=amt_tol
+            )
+            sales_tally_voucher_df = build_sales_vs_tally_vs_voucher(
+                sales_audit_df, v_lines, amt_tol=amt_tol
+            )
+
             total_sales_correct = round(sales_df["Sales_Gross_Amount"].sum(), 2)
             total_bank_received = round(bank_party_df["Credit"].sum(), 2)
             exact_outstanding = round(ob_tally + total_sales_correct - total_bank_received, 2)
@@ -657,47 +859,59 @@ if bank_file and sales_file and tally_file:
             m3.metric("Exact Outstanding", f"₹{exact_outstanding:,.2f}")
             m4.metric("Diff vs Tally Closing", f"₹{net_diff_vs_tally:,.2f}")
 
-            t1, t2, t3, t4, t5 = st.tabs([
-                "📌 Summary & Outstanding",
+            t1, t2, t3, t4, t5, t6, t7 = st.tabs([
+                "📌 Summary",
+                "🔗 Sales vs Voucher vs Bank",
+                "📊 Sales vs Tally vs Voucher",
                 "🚨 Sales vs Tally Mismatches",
                 "🏦 Bank vs Tally Mismatches",
-                "📄 Voucher vs Bank & Prior Bills",
-                "📋 Invoice-wise Outstanding",
+                "📄 Voucher vs Bank",
+                "📋 Invoice Outstanding",
             ])
 
             with t1:
-                st.dataframe(summary_df, use_container_width=True)
+                st.dataframe(format_dates_for_display(summary_df), use_container_width=True)
                 if not tally_other_df.empty:
                     st.warning("Tally mein Sales/Receipt ke alawa yeh extra entries (Payment/Journal/CN) bhi hain:")
-                    st.dataframe(tally_other_df, use_container_width=True)
+                    st.dataframe(format_dates_for_display(tally_other_df), use_container_width=True)
 
             with t2:
-                sales_mm = sales_audit_df[sales_audit_df["Status"] != "Matched"]
-                st.write(f"**Total Sales Mismatches:** {len(sales_mm)}")
-                st.dataframe(sales_mm, use_container_width=True)
+                st.write("**List of Sales Voucher vs Payment Voucher vs Bank Statement:**")
+                st.dataframe(format_dates_for_display(sales_voucher_bank_df), use_container_width=True)
 
             with t3:
-                bank_mm = bank_audit_df[bank_audit_df["Status"] != "Matched"]
-                st.write(f"**Total Bank vs Tally Receipt Mismatches:** {len(bank_mm)}")
-                st.dataframe(bank_mm, use_container_width=True)
+                st.write("**List of Sales Voucher vs Tally vs Payment Voucher:**")
+                st.dataframe(format_dates_for_display(sales_tally_voucher_df), use_container_width=True)
 
             with t4:
+                sales_mm = sales_audit_df[sales_audit_df["Status"] != "Matched"]
+                st.write(f"**Total Sales Mismatches:** {len(sales_mm)}")
+                st.dataframe(format_dates_for_display(sales_mm), use_container_width=True)
+
+            with t5:
+                bank_mm = bank_audit_df[bank_audit_df["Status"] != "Matched"]
+                st.write(f"**Total Bank vs Tally Receipt Mismatches:** {len(bank_mm)}")
+                st.dataframe(format_dates_for_display(bank_mm), use_container_width=True)
+
+            with t6:
                 if voucher_bank_audit_df.empty:
                     st.info("Koi Payment Voucher PDF upload nahi hua hai.")
                 else:
                     st.write("**Payment Voucher Total vs Bank Statement:**")
-                    st.dataframe(voucher_bank_audit_df, use_container_width=True)
+                    st.dataframe(format_dates_for_display(voucher_bank_audit_df), use_container_width=True)
                     sales_keys = set(sales_df["Inv_Loose_Key"])
                     prior_bills = v_lines[~v_lines["Inv_Loose_Key"].isin(sales_keys)]
                     if not prior_bills.empty:
                         st.write("**Vouchers mein mention kiye gaye Opening / Prior-Year Bills (Current Sales Sheet mein nahi):**")
-                        st.dataframe(prior_bills, use_container_width=True)
+                        st.dataframe(format_dates_for_display(prior_bills), use_container_width=True)
 
-            with t5:
-                st.dataframe(inv_outstanding_df, use_container_width=True)
+            with t7:
+                st.dataframe(format_dates_for_display(inv_outstanding_df), use_container_width=True)
 
             excel_bytes = export_to_excel({
                 "Summary_Reconciliation": summary_df,
+                "Sales_vs_Voucher_vs_Bank": sales_voucher_bank_df,
+                "Sales_vs_Tally_vs_Voucher": sales_tally_voucher_df,
                 "Exact_Outstanding_Invoices": inv_outstanding_df,
                 "Mismatch_Sales_vs_Tally": sales_audit_df[sales_audit_df["Status"] != "Matched"],
                 "Mismatch_Bank_vs_Tally": bank_audit_df[bank_audit_df["Status"] != "Matched"],
